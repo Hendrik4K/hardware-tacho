@@ -1,157 +1,245 @@
 #!/usr/bin/env python3
-"""Builds docs/demo.gif: a big arrow in the middle of a (neutral) desktop flies to the panel,
-the camera zooms in on the way, and at the end the real gauges are seen moving.
+"""Builds docs/demo.gif from a real recording of the applet.
 
-usage: make-demo-gif.py <folder with recorded panel frames 0001.png …> [crop x0 x1]
-The frames are a recording of the applet only (e.g. ffmpeg x11grab, 20 fps), so nothing
-private from the real desktop ends up in the GIF."""
-import math, pathlib, subprocess, sys, tempfile
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+The mouse pointer starts big in the middle of a tidy desktop and moves to the panel while the
+camera zooms in. Then the recorded applet runs through its states (full load, power-limit star,
+rising temperature, heat-throttling flame), and the pointer hovers over GPU and CPU, where the
+applet shows the temperatures.
 
-FPS = 20
-W, H = 1920, 1080                 # scene
-OUT_W, OUT_H = 640, 360           # GIF
-PANEL_H = 40
-rec = pathlib.Path(sys.argv[1])
-x0, x1 = (int(sys.argv[2]), int(sys.argv[3])) if len(sys.argv) > 3 else (0, None)
-frames = [Image.open(p).convert("RGB") for p in sorted(rec.glob("*.png"))]
-frames = [f.crop((x0, 0, x1 or f.width, f.height)) for f in frames]
-TW, TH = frames[0].size
-TX, TY = 1460, H - PANEL_H        # where the gauges sit on the scene panel
+  make-demo-gif.py --scene desktop.png --rec frames/ --rec-x 851 --crop 21 266 --sync 91 \\
+                   --cursor cursor.png --hotspot 4 4 [--out docs/demo.gif]
 
-# panel colour per row from the empty border of the recording, so the gauges blend in
-def row_colors(img, border=8):
-    rows = []
-    for y in range(img.height):
-        px = sorted([img.getpixel((x, y)) for x in list(range(border)) + list(range(img.width - border, img.width))],
-                    key=sum)
-        rows.append(px[len(px) // 2])
-    return rows
-ROWS = row_colors(frames[0])
-PANEL = ROWS[len(ROWS) // 2]
+--scene   1920x1080 picture of the desktop without the applet (the applet area is pasted from the recording)
+--rec     recording of the applet only (ffmpeg x11grab, 20 fps, frames 0001.png ...)
+--rec-x   x position of the cropped recording on the scene; --crop: x range used from each frame
+--sync    recording frame where the load starts (t = 0 of the demo timeline)
+--labels  scene x of the centre of the "GPU" and "CPU" labels (for the hover)
+"""
+import argparse, math, pathlib, subprocess, tempfile
+import numpy as np
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--scene", required=True)
+ap.add_argument("--rec", required=True)
+ap.add_argument("--rec-x", type=int, required=True)
+ap.add_argument("--crop", type=int, nargs=2, required=True)
+ap.add_argument("--sync", type=int, required=True)
+ap.add_argument("--cursor", required=True)
+ap.add_argument("--hotspot", type=int, nargs=2, default=(0, 0))
+ap.add_argument("--labels", type=int, nargs=2, default=(874, 989))
+ap.add_argument("--out", default=str(pathlib.Path(__file__).resolve().parent.parent / "docs" / "demo.gif"))
+args = ap.parse_args()
+
+REC_FPS, FPS = 20, 15
+OUT_W, OUT_H = 640, 360
+W, H, PANEL_H = 1920, 1080, 40
+
+scene = Image.open(args.scene).convert("RGB")
+rec = [Image.open(p).convert("RGB").crop((args.crop[0], 0, args.crop[1], 40))
+       for p in sorted(pathlib.Path(args.rec).glob("*.png"))]
+TW = rec[0].width
+TX, TY = args.rec_x, H - PANEL_H
+cursor = Image.open(args.cursor).convert("RGBA")
+HOT = (args.hotspot[0] / cursor.width, args.hotspot[1] / cursor.height)
+
 
 def font(size, bold=True):
-    for name in ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf", "NotoSans-Bold.ttf"):
-        for base in ("/usr/share/fonts/dejavu-sans-fonts", "/usr/share/fonts/truetype/dejavu",
-                     "/usr/share/fonts/google-noto"):
-            p = pathlib.Path(base) / name
-            if p.exists():
-                return ImageFont.truetype(str(p), size)
-    return ImageFont.load_default()
+    name = "Noto Sans:bold" if bold else "Noto Sans"
+    path = subprocess.run(["fc-match", "-f", "%{file}", name], capture_output=True, text=True).stdout
+    return ImageFont.truetype(path, size)
 
-# --- static desktop: soft gradient, a few generic panel icons -------------------
-bg = Image.new("RGB", (W, H))
-d = ImageDraw.Draw(bg)
-for y in range(H):
-    t = y / H
-    d.line([(0, y), (W, y)], fill=(int(28 + 30 * t), int(36 + 18 * t), int(70 + 40 * t)))
-glow = Image.new("L", (W, H), 0)
-ImageDraw.Draw(glow).ellipse([W * 0.15, H * 0.05, W * 0.85, H * 0.95], fill=90)
-glow = glow.filter(ImageFilter.GaussianBlur(160))
-bg = Image.composite(Image.new("RGB", (W, H), (88, 70, 150)), bg, glow)
-d = ImageDraw.Draw(bg)
-for k, col in enumerate(ROWS):
-    d.line([(0, H - PANEL_H + k), (W, H - PANEL_H + k)], fill=col)
-d.line([(0, H - PANEL_H), (W, H - PANEL_H)], fill=tuple(min(255, c + 25) for c in PANEL))
-for i, col in enumerate([(70, 140, 230), (220, 120, 60), (90, 180, 120), (200, 200, 210)]):
-    x = 14 + i * 44
-    d.rounded_rectangle([x, H - 34, x + 28, H - 6], radius=7, fill=col)
-d.text((W - 70, H - 30), "12:00", font=font(18, False), fill=(225, 228, 235))
 
-# soft left/right edges for the recorded gauges
-mask = Image.new("L", (TW, TH), 255)
-md = ImageDraw.Draw(mask)
-for i in range(14):
-    md.line([(i, 0), (i, TH)], fill=int(255 * (i / 14) ** 1.5))
-    md.line([(TW - 1 - i, 0), (TW - 1 - i, TH)], fill=int(255 * (i / 14) ** 1.5))
+def ease(x):
+    x = min(max(x, 0), 1)
+    return x * x * (3 - 2 * x)
 
-title_font = font(64)
-sub_font = font(30, False)
-
-def arrow(scale, angle, alpha=255):
-    """arrow image pointing in direction `angle` (radians), tip at the image centre's far edge"""
-    S = 4
-    L = int(260 * scale * S)
-    w = int(L * 0.62)
-    img = Image.new("RGBA", (L, w), (0, 0, 0, 0))
-    g = ImageDraw.Draw(img)
-    shaft = w * 0.2
-    head = L * 0.42
-    pts = [(0, w / 2 - shaft), (L - head, w / 2 - shaft), (L - head, 0), (L, w / 2),
-           (L - head, w), (L - head, w / 2 + shaft), (0, w / 2 + shaft)]
-    g.polygon(pts, fill=(255, 196, 40, alpha))
-    g.line(pts + [pts[0]], fill=(40, 25, 0, alpha), width=max(2, int(L * 0.018)), joint="curve")
-    img = img.resize((max(1, L // S), max(1, w // S)), Image.LANCZOS)
-    return img.rotate(-math.degrees(angle), resample=Image.BICUBIC, expand=True), L / S
-
-def ease(t):
-    t = min(max(t, 0), 1)
-    return t * t * (3 - 2 * t)
 
 def lerp(a, b, t):
     return a + (b - a) * t
 
-TARGET = (TX + TW * 0.5, TY - 6)              # arrow tip ends just above the gauges
-BIG = 1.7                                     # start size: the arrow's middle sits in the middle of the screen
-_ang = math.atan2(TARGET[1] - H / 2, TARGET[0] - W / 2)
-START = (W / 2 + math.cos(_ang) * 130 * BIG, H / 2 + math.sin(_ang) * 130 * BIG)
-ANGLE = math.atan2(TARGET[1] - START[1], TARGET[0] - START[0])
-FULL = (0, 0, W, H)
-VW = 440
-END_VIEW = (TARGET[0] - VW / 2, H - VW * 9 / 16, TARGET[0] + VW / 2, H)
 
-T_INTRO, T_FLY, T_HOLD, T_FADE = 1.0, 2.2, 4.2, 0.5
-total = int((T_INTRO + T_FLY + T_HOLD + T_FADE) * FPS)
-rec_offset = int(len(frames) - (T_INTRO + T_FLY + T_HOLD) * FPS)   # load peak falls into the hold phase
-rec_offset = max(0, min(rec_offset, len(frames) - 1))
+# --- timeline (seconds of the GIF) -----------------------------------------------
+T_INTRO, T_FLY = 1.0, 2.3
+T_LOAD = T_INTRO + T_FLY + 0.4        # demo t = 0: load starts (recording frame --sync)
+DEMO_END = 17.0
+T_END = T_LOAD + DEMO_END
+T_FADE = 0.6
+TOTAL = T_END + T_FADE
 
-out = []
-for i in range(total):
-    t = i / FPS
-    scene = bg.copy()
-    fr = frames[min(len(frames) - 1, max(0, i + rec_offset - int(T_INTRO * FPS)))]
-    scene.paste(fr, (TX, TY), mask)
-    d = ImageDraw.Draw(scene)
+# camera: whole desktop -> close-up of the applet, with room above it for the captions
+CX = TX + TW / 2
+VW = 500
+END_VIEW = (CX - VW / 2, H - VW * 9 / 16, CX + VW / 2, H)
 
-    fly = ease((t - T_INTRO) / T_FLY)
+
+def view_at(t):
+    z = ease((t - T_INTRO - 0.2) / (T_FLY + 0.1))
+    return [lerp(a, b, z) for a, b in zip((0, 0, W, H), END_VIEW)]
+
+
+def to_out(view, x, y):
+    return ((x - view[0]) / (view[2] - view[0]) * OUT_W, (y - view[1]) / (view[3] - view[1]) * OUT_H)
+
+
+# pointer path in scene coordinates (its tip); size in GIF pixels
+GPU_L, CPU_L, LABEL_Y = args.labels[0] + 9, args.labels[1] + 9, TY + 27
+REST = (CX + 40, TY - 30)              # waits just above the gauges during the show
+POINTS = [  # (demo t, x, y)
+    (11.0, *REST), (12.0, GPU_L, LABEL_Y), (13.7, GPU_L + 1, LABEL_Y), (14.1, CPU_L, LABEL_Y),
+    (15.7, CPU_L + 1, LABEL_Y), (16.4, CX + 70, TY - 60), (DEMO_END, CX + 70, TY - 60)]
+REAL_SIZE = 24 * OUT_W / VW            # the real 24 px pointer, seen through the zoomed camera
+
+
+def pointer_at(t):
+    """(tip position, size, position given in GIF space?)"""
+    if t < T_INTRO + T_FLY:
+        f = ease((t - T_INTRO) / T_FLY)
+        big = 130 * (1 + 0.05 * math.sin(t * 6)) if t < T_INTRO else 130
+        size = lerp(big, REAL_SIZE, f)
+        # starts with its middle in the middle of the screen and ends at REST
+        end = to_out(view_at(t), *REST)
+        start = (OUT_W / 2 - size * (0.5 - HOT[0]), OUT_H / 2 - size * (0.5 - HOT[1]))
+        return (lerp(start[0], end[0], f), lerp(start[1], end[1], f)), size, True
+    d = t - T_LOAD
+    if d <= POINTS[0][0]:
+        return (REST[0], REST[1] + 3 * math.sin(t * 2.2)), REAL_SIZE, False
+    for (t0, x0, y0), (t1, x1, y1) in zip(POINTS, POINTS[1:]):
+        if d <= t1:
+            f = ease((d - t0) / (t1 - t0))
+            return (lerp(x0, x1, f), lerp(y0, y1, f)), REAL_SIZE, False
+    return POINTS[-1][1:], REAL_SIZE, False
+
+
+def rec_frame(t):
+    i = args.sync + int(round((t - T_LOAD) * REC_FPS))
+    return rec[min(max(i, 0), len(rec) - 1)]
+
+
+# the applet blends into the scene with soft left/right edges
+mask = Image.new("L", (TW, 40), 255)
+md = ImageDraw.Draw(mask)
+for i in range(8):
+    md.line([(i, 0), (i, 40)], fill=int(255 * (i + 1) / 9))
+    md.line([(TW - 1 - i, 0), (TW - 1 - i, 40)], fill=int(255 * (i + 1) / 9))
+
+# --- captions -----------------------------------------------------------------------
+F_BIG, F_MID, F_SMALL = font(34), font(26), font(19)
+CAPTIONS = [  # (from, to, text, colour) in demo time
+    (0.0, 2.6, "FULL LOAD", (120, 255, 140)),
+    (3.5, 5.4, "POWER LIMIT", (255, 205, 60)),
+    (5.5, 8.5, "TEMPERATURE", (255, 225, 90)),
+    (8.5, 11.4, "THERMAL THROTTLING", (255, 120, 40)),
+    (12.0, 16.0, "HOVER = TEMPERATURE", (235, 240, 255)),
+]
+
+
+def gpu_temp(d):   # same curve as the recorded demo (chip temperature)
+    if d < 5.5:
+        return lerp(42, 62, ease(d / 3.5))
+    return lerp(62, 92, ease((d - 5.5) / 3.0))
+
+
+def draw_caption(img, d):
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    g = ImageDraw.Draw(layer)
+    for a, b, text, col in CAPTIONS:
+        if not a <= d < b:
+            continue
+        alpha = min(1, (d - a) / 0.25, (b - d) / 0.25)
+        pop = 1 + 0.25 * (1 - ease((d - a) / 0.3))
+        base = F_SMALL if text.startswith("hover") else F_BIG if len(text) < 16 else F_MID
+        ff = base.font_variant(size=int(base.size * pop))
+        y = OUT_H * 0.42
+        halo = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        ImageDraw.Draw(halo).text((OUT_W / 2, y), text, font=ff, anchor="mm", fill=(*col, int(200 * alpha)))
+        layer.alpha_composite(halo.filter(ImageFilter.GaussianBlur(7)))
+        g.text((OUT_W / 2 + 2, y + 2), text, font=ff, anchor="mm", fill=(0, 0, 0, int(150 * alpha)))
+        g.text((OUT_W / 2, y), text, font=ff, anchor="mm", fill=(*col, int(255 * alpha)))
+        if text == "POWER LIMIT":
+            w = g.textlength(text, font=ff)
+            sx, r = OUT_W / 2 - w / 2 - ff.size * 0.75, ff.size * 0.5
+            pts = [(sx + (r if i % 2 == 0 else r * 0.45) * math.sin(i * math.pi / 5),
+                    y - (r if i % 2 == 0 else r * 0.45) * math.cos(i * math.pi / 5)) for i in range(10)]
+            g.polygon(pts, fill=(*col, int(255 * alpha)), outline=(120, 70, 0, int(255 * alpha)))
+        if text == "TEMPERATURE":
+            # horizontal thermometer: fills from green over yellow to orange as the temperature rises
+            temp = gpu_temp(d)
+            x0, x1, by = OUT_W / 2 - 140, OUT_W / 2 + 140, y + 34
+            frac = (temp - 35) / (110 - 35)
+            g.rounded_rectangle([x0, by - 7, x1, by + 7], radius=7, fill=(20, 22, 30, int(170 * alpha)),
+                                outline=(255, 255, 255, int(120 * alpha)))
+            for k in range(int((x1 - x0 - 4) * frac)):
+                p = k / (x1 - x0)
+                c = (int(lerp(80, 255, min(1, p * 1.6))), int(lerp(220, 120, max(0, p - 0.45) * 1.8)), 50)
+                g.line([(x0 + 2 + k, by - 5), (x0 + 2 + k, by + 5)], fill=(*c, int(255 * alpha)))
+            g.text((x1 + 12, by), f"{round(temp)} °C", font=F_SMALL, anchor="lm",
+                   fill=(255, 255, 255, int(255 * alpha)))
+    img.alpha_composite(layer)
+
+
+def glow(tacho, strength):
+    """the coloured parts of the gauges light up (full load)"""
+    a = np.asarray(tacho, float)
+    sat = a.max(-1) - a.min(-1)
+    m = Image.fromarray(np.clip((sat - 60) * 3, 0, 255).astype("uint8")).filter(ImageFilter.GaussianBlur(3))
+    col = Image.new("RGB", tacho.size, (90, 255, 120))
+    lit = ImageChops.screen(tacho, Image.composite(col, Image.new("RGB", tacho.size), m))
+    return Image.blend(tacho, lit, strength)
+
+
+frames = []
+for k in range(int(TOTAL * FPS)):
+    t = k / FPS
+    if T_INTRO < t < T_INTRO + T_FLY + 0.2:   # the flight runs at half the frame rate: keeps the file small
+        t = (k // 2) * 2 / FPS
+    d = t - T_LOAD
+    img = scene.copy()
+    tacho = rec_frame(t)
+    if 0 <= d < 2.6:
+        tacho = glow(tacho, 0.55 + 0.45 * math.sin(d * 7) ** 2)
+    img.paste(tacho, (TX, TY), mask)
+    if 0 <= d < 2.6:   # soft light above the panel while the gauges flare up
+        halo = Image.new("L", (W, H), 0)
+        ImageDraw.Draw(halo).ellipse([TX, TY - 22, TX + TW, TY + 30], fill=int(16 * round(7 * (1 - d / 2.6))))
+        halo = halo.filter(ImageFilter.GaussianBlur(12))
+        img = Image.composite(ImageChops.screen(img, Image.new("RGB", img.size, (70, 200, 100))), img, halo)
+
+    view = view_at(t)
+    out = img.crop(tuple(int(v) for v in view)).resize((OUT_W, OUT_H), Image.LANCZOS).convert("RGBA")
+
     if t < T_INTRO + 0.6:
-        a = int(255 * (1 - ease((t - T_INTRO) / 0.6)))
-        layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-        ld = ImageDraw.Draw(layer)
-        ld.text((W / 2, H * 0.14), "Hardware Tacho", font=title_font, anchor="mm", fill=(255, 255, 255, a))
-        ld.text((W / 2, H * 0.14 + 64), "GPU · VRAM · CPU · RAM in your Cinnamon panel",
-                font=sub_font, anchor="mm", fill=(220, 225, 240, a))
-        scene.paste(layer, (0, 0), layer)
+        a = 1 - ease((t - T_INTRO) / 0.6)
+        lay = Image.new("RGBA", out.size, (0, 0, 0, 0))
+        g = ImageDraw.Draw(lay)
+        for dx, dy, c in ((2, 2, (0, 0, 0, int(160 * a))), (0, 0, (255, 255, 255, int(255 * a)))):
+            g.text((OUT_W / 2 + dx, 44 + dy), "Hardware Tacho", font=font(40), anchor="mm", fill=c)
+            g.text((OUT_W / 2 + dx, 82 + dy), "GPU · VRAM · CPU · RAM in your Cinnamon panel",
+                   font=font(17, False), anchor="mm", fill=c)
+        out.alpha_composite(lay)
 
-    # arrow: big in the middle, pulses, then flies and shrinks; bobs a little once it has arrived
-    pulse = 1 + 0.06 * math.sin(t * 6) if t < T_INTRO else 1
-    scale = lerp(BIG, 0.16, fly) * pulse
-    tip = (lerp(START[0], TARGET[0], fly), lerp(START[1], TARGET[1], fly))
-    if fly >= 1:
-        bob = 4 * math.sin((t - T_INTRO - T_FLY) * 5)
-        tip = (tip[0] - bob * math.cos(ANGLE), tip[1] - bob * math.sin(ANGLE))
-    img, length = arrow(scale, ANGLE)
-    cx = tip[0] - math.cos(ANGLE) * length / 2
-    cy = tip[1] - math.sin(ANGLE) * length / 2
-    scene.paste(img, (int(cx - img.width / 2), int(cy - img.height / 2)), img)
+    draw_caption(out, d)
 
-    # camera follows the arrow; the zoom runs slightly behind it
-    z = ease((t - T_INTRO - 0.3) / (T_FLY + 0.2))
-    view = [lerp(a, b, z) for a, b in zip(FULL, END_VIEW)]
-    frame = scene.crop(tuple(int(v) for v in view)).resize((OUT_W, OUT_H), Image.LANCZOS)
-    out.append(frame)
+    pos, size, gif_space = pointer_at(t)
+    tip = pos if gif_space else to_out(view, *pos)
+    cur = cursor.resize((max(1, int(size)), max(1, int(size))), Image.LANCZOS)
+    x, y = int(tip[0] - HOT[0] * size), int(tip[1] - HOT[1] * size)
+    if -size < x < OUT_W and -size < y < OUT_H:
+        lay = Image.new("RGBA", out.size, (0, 0, 0, 0))
+        lay.paste(cur, (x, y))
+        out.alpha_composite(lay)
+    frames.append(out.convert("RGB"))
 
-# last half second: cross-fade back to the first frame, so the loop is smooth
-n_fade = int(T_FADE * FPS)
-for k in range(n_fade):
-    out[-n_fade + k] = Image.blend(out[-n_fade + k], out[0], (k + 1) / n_fade)
+# last bit: cross-fade back to the first frame, so the loop is smooth
+nf = int(T_FADE * FPS)
+for k in range(nf):
+    frames[-nf + k] = Image.blend(frames[-nf + k], frames[0], (k + 1) / nf)
 
 with tempfile.TemporaryDirectory() as tmp:
-    for k, f in enumerate(out):
+    for k, f in enumerate(frames):
         f.save(f"{tmp}/{k:04d}.png")
-    dst = pathlib.Path(__file__).resolve().parent.parent / "docs" / "demo.gif"
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-framerate", str(FPS), "-i", f"{tmp}/%04d.png",
                     "-vf", "split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];"
                            "[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle",
-                    "-loop", "0", str(dst)], check=True)
-    print(dst, dst.stat().st_size // 1024, "KB")
+                    "-loop", "0", args.out], check=True)
+print(args.out, pathlib.Path(args.out).stat().st_size // 1024, "KB,", len(frames), "frames")

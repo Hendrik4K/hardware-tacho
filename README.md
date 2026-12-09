@@ -7,7 +7,7 @@
 
 **Tiny live gauges for GPU load, VRAM, CPU load and RAM – right in your Cinnamon panel.**
 
-![Demo: an arrow flies to the panel and the camera zooms in on the moving gauges](docs/demo.gif)
+![Demo: the mouse pointer flies to the panel, the gauges go to full load, show the power-limit star, the heat flame, and the temperatures on hover](docs/demo.gif)
 
 <p>
   <a href="https://github.com/Hendrik4K/hardware-tacho/releases/latest/download/hardware-tacho-installer.sh"><img alt="Download installer" src="https://img.shields.io/badge/%E2%AC%87%20Download-Installer-2ea44f?style=for-the-badge"></a>
@@ -99,7 +99,7 @@ Kleine Live-Tachos für GPU-Last, VRAM, CPU-Last und RAM in der Cinnamon-Leiste.
 
 - `tools/build-release.sh` – builds `dist/hardware-tacho-installer.sh` (installer with the applet packed inside) and `dist/SHA256SUMS`
 - `tools/make-pot.py` – updates the translation template (like `cinnamon-xlet-makepot`, without python3-polib)
-- `tools/make-demo-gif.py` – builds `docs/demo.gif` from a screen recording of the applet only
+- `tools/make-demo-gif.py` – builds `docs/demo.gif` from a desktop picture and a recording of the applet (the demo load is simulated)
 - the folder `hw-tacho@Hendrik4K/` has the layout of the [Cinnamon Spices](https://github.com/linuxmint/cinnamon-spices-applets) repository
 
 ## License
