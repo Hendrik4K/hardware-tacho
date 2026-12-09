@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: hw-tacho@Hendrik4K\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-09 13:55+0100\n"
+"POT-Creation-Date: 2026-12-09 15:02+0100\n"
 "PO-Revision-Date: YEAR-MO-DA HO:MI+ZONE\n"
 "Last-Translator: FULL NAME <EMAIL@ADDRESS>\n"
 "Language-Team: LANGUAGE <LL@li.org>\n"
@@ -17,75 +17,75 @@ msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
 "Content-Transfer-Encoding: 8bit\n"
 
-#: applet.js:67
+#: applet.js:68
 msgid "GPU"
 msgstr ""
 
-#: applet.js:68
+#: applet.js:69
 msgid "Core"
 msgstr ""
 
-#: applet.js:69 applet.js:241
+#: applet.js:70 applet.js:256
 msgid "Memory"
 msgstr ""
 
-#: applet.js:70 applet.js:240
+#: applet.js:71 applet.js:255
 msgid "Chip"
 msgstr ""
 
-#: applet.js:71 applet.js:240
+#: applet.js:72 applet.js:255
 msgid "Hotspot"
 msgstr ""
 
-#: applet.js:72
+#: applet.js:73
 msgid "SoC"
 msgstr ""
 
-#: applet.js:73 applet.js:75
+#: applet.js:74 applet.js:76
 msgid "Voltage regulator"
 msgstr ""
 
-#: applet.js:74
+#: applet.js:75
 msgid "Coolant"
 msgstr ""
 
-#: applet.js:76
+#: applet.js:77
 msgid "Mainboard (PROCHOT)"
 msgstr ""
 
-#: applet.js:169
+#: applet.js:184
 msgid "{name} {temp} °C – {diff} °C above max ({max} °C)"
 msgstr ""
 
-#: applet.js:170
+#: applet.js:185
 msgid "{name} {temp} °C – {diff} °C below max ({max} °C)"
 msgstr ""
 
-#: applet.js:171
+#: applet.js:186
 msgid "{name} {temp} °C – exactly at max ({max} °C)"
 msgstr ""
 
-#: applet.js:178
+#: applet.js:193
 msgid "{name} {temp} °C – {left} °C left to max ({max} °C)"
 msgstr ""
 
-#: applet.js:283
+#: applet.js:289
 msgid "Max. power reached: {power} of {cap} W"
 msgstr ""
 
-#: applet.js:285
+#: applet.js:291
 msgid "Max. power (watts) reached"
 msgstr ""
 
-#: applet.js:288
+#: applet.js:294
 msgid "Max. current (amps) of the power supply reached"
 msgstr ""
 
-#: applet.js:291
+#: applet.js:297
 msgid "{name} too hot"
 msgstr ""
 
-#: applet.js:327 applet.js:329
+#: applet.js:335 applet.js:337
 msgid "Temperature"
 msgstr ""
 

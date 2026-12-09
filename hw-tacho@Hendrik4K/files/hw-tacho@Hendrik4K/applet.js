@@ -4,15 +4,16 @@
 // throttled because of heat. A yellow star on the needle hub means the power limit is reached.
 // The memory arcs (VRAM, RAM) are lilac and run out into pink as they fill up.
 // Hovering over GPU or CPU shows the temperature instead of the label.
-// All values come straight from /sys and /proc – no helper programs, no root.
+// All values come straight from /sys and /proc – no helper programs, no root. Files are read
+// asynchronously, so the panel never waits for a sensor.
 //
 // Light on resources: one timer (default every 2 s), sensors of hidden sections are not read,
 // gauges only repaint when what they show actually changed, and the needle animation stops
 // as soon as the needles are at rest.
 const Applet = imports.ui.applet;
-const Mainloop = imports.mainloop;
 const St = imports.gi.St;
 const GLib = imports.gi.GLib;
+const Gio = imports.gi.Gio;
 const Clutter = imports.gi.Clutter;
 const Cairo = imports.cairo;
 const Tooltips = imports.ui.tooltips;
@@ -21,7 +22,7 @@ const Util = imports.misc.util;
 const Gettext = imports.gettext;
 
 const UUID = "hw-tacho@Hendrik4K";
-Gettext.bindtextdomain(UUID, GLib.get_home_dir() + "/.local/share/locale");
+Gettext.bindtextdomain(UUID, GLib.get_user_data_dir() + "/locale");
 function _(str) {
     return Gettext.dgettext(UUID, str);
 }
@@ -91,17 +92,31 @@ try {
     ONE_DECIMAL = { format: (n) => n.toFixed(1) };
 }
 
-function readText(path) {
-    try {
-        const [ok, bytes] = GLib.file_get_contents(path);
-        return ok ? DECODER.decode(bytes).trim() : null;
-    } catch (e) {
-        return null;
-    }
+// whole file as bytes, or null; asynchronous, so the panel never blocks on a slow sensor
+function readBytes(path) {
+    return new Promise((resolve) => {
+        try {
+            Gio.File.new_for_path(path).load_contents_async(null, (file, res) => {
+                try {
+                    const [ok, bytes] = file.load_contents_finish(res);
+                    resolve(ok ? bytes : null);
+                } catch (e) {
+                    resolve(null);
+                }
+            });
+        } catch (e) {
+            resolve(null);
+        }
+    });
 }
 
-function readNum(path) {
-    const t = readText(path);
+async function readText(path) {
+    const bytes = await readBytes(path);
+    return bytes ? DECODER.decode(bytes).trim() : null;
+}
+
+async function readNum(path) {
+    const t = await readText(path);
     const n = t === null ? NaN : Number(t);
     return Number.isFinite(n) ? n : null;
 }
@@ -117,26 +132,26 @@ function listDir(path) {
     return names;
 }
 
-function hwmonByName(names) {
+async function hwmonByName(names) {
     for (const h of listDir("/sys/class/hwmon")) {
         const p = `/sys/class/hwmon/${h}`;
-        if (names.includes(readText(`${p}/name`))) return p;
+        if (names.includes(await readText(`${p}/name`))) return p;
     }
     return null;
 }
 
 // temperature sensors of a hwmon by label: {edge: ".../temp1_input", ...}
-function tempInputs(hwmon) {
+async function tempInputs(hwmon) {
     const map = {};
     for (const f of listDir(hwmon)) {
         const m = f.match(/^(temp\d+)_label$/);
-        if (m) map[readText(`${hwmon}/${f}`)] = `${hwmon}/${m[1]}_input`;
+        if (m) map[await readText(`${hwmon}/${f}`)] = `${hwmon}/${m[1]}_input`;
     }
     return map;
 }
 
-function readTemp(path) {
-    const v = path ? readNum(path) : null;
+async function readTemp(path) {
+    const v = path ? await readNum(path) : null;
     return v === null ? null : v / 1000;
 }
 
@@ -184,13 +199,14 @@ function warnText(name, temp, max) {
 // AMD Radeon via amdgpu sysfs; other GPUs (NVIDIA, Intel) do not offer these files,
 // then the GPU section simply stays hidden.
 class GpuSensor {
-    constructor() {
+    // finds the card once at start
+    async init() {
         // the card with the most VRAM is the dedicated one (not the integrated graphics)
         let best = 0;
         for (const c of listDir("/sys/class/drm")) {
             if (!/^card\d+$/.test(c)) continue;
             const dev = `/sys/class/drm/${c}/device`;
-            const total = readNum(`${dev}/mem_info_vram_total`) || 0;
+            const total = (await readNum(`${dev}/mem_info_vram_total`)) || 0;
             if (total > best) {
                 best = total;
                 this.dev = dev;
@@ -200,12 +216,12 @@ class GpuSensor {
         this.vramTotal = best;   // does not change, read once
         const hw = listDir(`${this.dev}/hwmon`)[0];
         this.hwmon = hw ? `${this.dev}/hwmon/${hw}` : null;
-        this.temps = this.hwmon ? tempInputs(this.hwmon) : {};
+        this.temps = this.hwmon ? await tempInputs(this.hwmon) : {};
         this.crit = {};
         for (const [label, input] of Object.entries(this.temps))
-            this.crit[label] = readTemp(input.replace(/_input$/, "_crit"));
+            this.crit[label] = await readTemp(input.replace(/_input$/, "_crit"));
         this.throttleTemp = this.crit.junction || this.crit.edge || 110;
-        const cap = this.hwmon ? readNum(`${this.hwmon}/power1_cap`) : null;
+        const cap = this.hwmon ? await readNum(`${this.hwmon}/power1_cap`) : null;
         this.powerCap = cap ? cap / 1e6 : null;
         this.powerPath = this.hwmon ? `${this.hwmon}/power1_average` : null;
     }
@@ -218,20 +234,19 @@ class GpuSensor {
         return known.some((l) => temps[l] >= this.crit[l] - GPU_THERMAL_MARGIN);
     }
 
-    read() {
+    async read() {
         if (!this.dev) return null;
         const d = this.dev;
-        const r = {
-            load: readNum(`${d}/gpu_busy_percent`),
-            vramUsed: readNum(`${d}/mem_info_vram_used`),
-            vramTotal: this.vramTotal,
-            edge: readTemp(this.temps.edge),
-            hotspot: readTemp(this.temps.junction),
-            mem: readTemp(this.temps.mem),
-            power: null,
-            reasons: [],
-        };
-        this._readMetrics(r);
+        const [load, vramUsed, edge, hotspot, mem, metrics] = await Promise.all([
+            readNum(`${d}/gpu_busy_percent`), readNum(`${d}/mem_info_vram_used`),
+            readTemp(this.temps.edge), readTemp(this.temps.junction), readTemp(this.temps.mem),
+            readBytes(`${d}/gpu_metrics`)]);
+        const r = { load, vramUsed, vramTotal: this.vramTotal, edge, hotspot, mem, reasons: [] };
+        const hits = this._parseMetrics(r, metrics);
+        // the power draw is only read when it is needed for the text
+        const power = hits.some((h) => h[0] === "power") && this.powerPath ? await readNum(this.powerPath) : null;
+        r.reasons = hits.map(([kind, name, sensor]) => ({ text: this._reasonText(r, kind, name, sensor, power),
+                                                          thermal: kind === "temp", sensor }));
         if (!this._nearThermalLimit(r)) r.reasons = r.reasons.filter((x) => !x.thermal);
 
         // early warning for sensors close to their limit that are not already a throttling reason
@@ -246,39 +261,30 @@ class GpuSensor {
         return r;
     }
 
-    // gpu_metrics v1.3: smoothed load and why the GPU is throttled
-    _readMetrics(r) {
-        let bytes;
-        try {
-            const [ok, b] = GLib.file_get_contents(`${this.dev}/gpu_metrics`);
-            if (!ok) return;
-            bytes = b;
-        } catch (e) {
-            return;
-        }
-        if (bytes.length < 120) return;
+    // gpu_metrics v1.3: smoothed load (written into r) and why the GPU is throttled ([kind, name, sensor] list)
+    _parseMetrics(r, bytes) {
+        const hits = [];
+        if (!bytes || bytes.length < 120) return hits;
         const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-        if (v.getUint8(2) !== 1 || v.getUint8(3) !== 3) return;
+        if (v.getUint8(2) !== 1 || v.getUint8(3) !== 3) return hits;
         const activity = v.getUint16(16, true);
         if (activity <= 100) r.load = activity;
         const lo = v.getUint32(112, true), hi = v.getUint32(116, true);
-        if (lo === 0xffffffff && hi === 0xffffffff) return;
+        if (lo === 0xffffffff && hi === 0xffffffff) return hits;
         const bit = (n) => (n < 32 ? (lo >>> n) & 1 : (hi >>> (n - 32)) & 1);
         for (const [from, to, kind, name, sensor] of THROTTLE_REASONS) {
             for (let n = from; n <= to; n++) {
                 if (bit(n)) {
-                    r.reasons.push({ text: this._reasonText(r, kind, name, sensor), thermal: kind === "temp",
-                                     sensor });
+                    hits.push([kind, name, sensor]);
                     break;
                 }
             }
         }
+        return hits;
     }
 
-    _reasonText(r, kind, name, sensor) {
+    _reasonText(r, kind, name, sensor, p) {
         if (kind === "power") {
-            // the power draw is only read when it is needed for this text
-            const p = this.powerPath ? readNum(this.powerPath) : null;
             return p !== null && this.powerCap
                 ? fill(_("Max. power reached: {power} of {cap} W"),
                        { power: Math.round(p / 1e6), cap: Math.round(this.powerCap) })
@@ -294,17 +300,18 @@ class GpuSensor {
 
 // AMD Ryzen (k10temp/zenpower), Intel (coretemp) and Raspberry Pi (cpu_thermal)
 class CpuSensor {
-    constructor() {
-        const hw = hwmonByName(["k10temp", "zenpower", "coretemp"]);
-        const temps = hw ? tempInputs(hw) : {};
+    // finds the temperature sensor once at start
+    async init() {
+        const hw = await hwmonByName(["k10temp", "zenpower", "coretemp"]);
+        const temps = hw ? await tempInputs(hw) : {};
         this.tempPath = temps.Tctl || temps["Package id 0"] || temps.Tdie || temps["Core 0"] || null;
         // Intel reports its limit itself (temp*_crit); Ryzen does not: X3D models throttle at 89 °C, the others at 95 °C
-        const crit = this.tempPath ? readTemp(this.tempPath.replace(/_input$/, "_crit")) : null;
-        const model = (readText("/proc/cpuinfo") || "").match(/model name\s*:\s*(.*)/);
+        const crit = this.tempPath ? await readTemp(this.tempPath.replace(/_input$/, "_crit")) : null;
+        const model = ((await readText("/proc/cpuinfo")) || "").match(/model name\s*:\s*(.*)/);
         if (crit && crit >= 60 && crit <= 125) this.tjmax = crit;
         else this.tjmax = model && /X3D/.test(model[1]) ? 89 : 95;
         // Raspberry Pi: one unlabelled sensor, the firmware throttles from 85 °C
-        const pi = !this.tempPath && hwmonByName(["cpu_thermal"]);
+        const pi = !this.tempPath && await hwmonByName(["cpu_thermal"]);
         if (pi) {
             this.tempPath = `${pi}/temp1_input`;
             this.tjmax = 85;
@@ -312,8 +319,10 @@ class CpuSensor {
         this.prev = null;
     }
 
-    read(withRam) {
-        const stat = (readText("/proc/stat") || "").split("\n", 1)[0].split(/\s+/).slice(1).map(Number);
+    async read(withRam) {
+        const [statText, temp, mem] = await Promise.all([
+            readText("/proc/stat"), readTemp(this.tempPath), withRam ? readText("/proc/meminfo") : null]);
+        const stat = (statText || "").split("\n", 1)[0].split(/\s+/).slice(1).map(Number);
         const idle = stat[3] + (stat[4] || 0);
         const total = stat.slice(0, 8).reduce((a, b) => a + (b || 0), 0);
         let load = null;
@@ -321,7 +330,6 @@ class CpuSensor {
             load = 100 * (1 - (idle - this.prev.idle) / (total - this.prev.total));
         this.prev = { idle, total };
 
-        const temp = readTemp(this.tempPath);
         const reasons = [], warnings = [];
         if (temp !== null && temp >= this.tjmax - 2)
             reasons.push({ text: limitText(_("Temperature"), temp, this.tjmax), thermal: true });
@@ -330,8 +338,7 @@ class CpuSensor {
 
         // used = total - available (cache the system can free at once does not count)
         let ramUsed = null, ramTotal = null;
-        if (withRam) {
-            const mem = readText("/proc/meminfo") || "";
+        if (mem) {
             const t = mem.match(MEM_TOTAL_RE), a = mem.match(MEM_AVAIL_RE);
             if (t && a) {
                 ramTotal = Number(t[1]) * 1024;
@@ -499,18 +506,18 @@ class Flame {
         this.actor.queue_repaint();
         // the flicker timer only runs while the flame is visible
         if (burning && !this._flicker)
-            this._flicker = Mainloop.timeout_add(FLAME_FRAME_MS, () => {
+            this._flicker = GLib.timeout_add(GLib.PRIORITY_DEFAULT, FLAME_FRAME_MS, () => {
                 if (!this.burning) {
                     this._flicker = 0;
-                    return false;
+                    return GLib.SOURCE_REMOVE;
                 }
                 this.actor.queue_repaint();
-                return true;
+                return GLib.SOURCE_CONTINUE;
             });
     }
 
     destroy() {
-        if (this._flicker) Mainloop.source_remove(this._flicker);
+        if (this._flicker) GLib.source_remove(this._flicker);
         this._flicker = 0;
     }
 
@@ -573,6 +580,7 @@ class HwTachoApplet extends Applet.Applet {
 
         this.gpu = new GpuSensor();
         this.cpu = new CpuSensor();
+        this.sensorsReady = false;
 
         this.box = new St.BoxLayout({ style: "spacing: 2px; padding: 0 6px;" });
         this.actor.add_child(this.box);
@@ -588,6 +596,19 @@ class HwTachoApplet extends Applet.Applet {
         this.box.add_child(this.cpuSection.actor);
         this.gauges = [this.gpuLoad, this.vram, this.cpuLoad, this.ram];
 
+        this._applyVisibility();
+        this._initSensors();
+    }
+
+    // finds the sensors in the background; the gauges start once that is done
+    async _initSensors() {
+        try {
+            await Promise.all([this.gpu.init(), this.cpu.init()]);
+        } catch (e) {
+            global.logError(`${UUID}: ${e}`);
+        }
+        if (this.removed) return;
+        this.sensorsReady = true;
         this._applyVisibility();
         this._startTimer();
     }
@@ -605,24 +626,38 @@ class HwTachoApplet extends Applet.Applet {
     }
 
     _startTimer() {
-        if (this._timer) Mainloop.source_remove(this._timer);
+        if (!this.sensorsReady) return;
+        if (this._timer) GLib.source_remove(this._timer);
         const seconds = Math.min(Math.max(Number(this.interval) || 2, 1), 10);
         // timeout_add_seconds lets the system bundle wakeups with other timers
-        this._timer = Mainloop.timeout_add_seconds(seconds, () => {
+        this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, seconds, () => {
             this._update();
-            return true;
+            return GLib.SOURCE_CONTINUE;
         });
     }
 
+    // opens the program from the settings, or else the first system monitor that is installed
     on_applet_clicked() {
-        let cmd = (this.clickCommand || "").trim();
-        if (!cmd) cmd = MONITORS.find((p) => GLib.find_program_in_path(p)) || "";
-        if (cmd) Util.spawnCommandLine(cmd);
+        const cmd = (this.clickCommand || "").trim();
+        if (cmd) {
+            try {
+                Util.spawn(GLib.shell_parse_argv(cmd)[1]);
+            } catch (e) {
+                global.logError(`${UUID}: ${e}`);
+            }
+            return;
+        }
+        for (const program of MONITORS) {
+            try {
+                Util.trySpawn([program]);
+                return;
+            } catch (e) {}   // not installed, try the next one
+        }
     }
 
     // panel made higher/lower: gauges, flames and labels grow with it
     on_panel_height_changed() {
-        F = Math.max(1, this.panel.height / (40 * (global.ui_scale || 1)));
+        F = Math.max(1, this._panelHeight / (40 * (global.ui_scale || 1)));
         for (const g of this.gauges) g.resize();
         for (const fl of [this.gpuFlame, this.cpuFlame]) fl.resize();
         for (const sec of [this.gpuSection, this.cpuSection]) {
@@ -699,11 +734,25 @@ class HwTachoApplet extends Applet.Applet {
         if (!lines.length) section.tooltip.hide();
     }
 
-    _update() {
+    // reads all shown sensors in the background, then updates the gauges; never runs twice at the same time
+    async _update() {
+        if (!this.sensorsReady || this.updating) return;
+        this.updating = true;
+        try {
+            const [g, c] = await Promise.all([this.gpuVisible ? this.gpu.read() : null,
+                                              this.cpuVisible ? this.cpu.read(this.showMemory) : null]);
+            if (!this.removed) this._show(g, c);
+        } catch (e) {
+            global.logError(`${UUID}: ${e}`);
+        } finally {
+            this.updating = false;
+        }
+    }
+
+    _show(g, c) {
         const now = Date.now();
         let moving = false;
 
-        const g = this.gpuVisible ? this.gpu.read() : null;
         if (g) {
             this.gpuFlame.update(g.reasons, now);
             this.gpuLoad.star = this.gpuFlame.power;
@@ -716,8 +765,7 @@ class HwTachoApplet extends Applet.Applet {
             this._setLabel(this.gpuSection);
         }
 
-        if (this.cpuVisible) {
-            const c = this.cpu.read(this.showMemory);
+        if (c) {
             this.cpuFlame.update(c.reasons, now);
             this.cpuLoad.star = this.cpuFlame.power;
             moving = this.cpuLoad.set(c.load, IDLE_GREEN, c.load === null ? "–" : `${Math.round(c.load)}%`,
@@ -735,17 +783,19 @@ class HwTachoApplet extends Applet.Applet {
     // needle animation: runs only while a needle is moving and then stops by itself
     _animate() {
         if (this._anim) return;
-        this._anim = Mainloop.timeout_add(ANIM_FRAME_MS, () => {
+        this._anim = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ANIM_FRAME_MS, () => {
             let moving = false;
             for (const gauge of this.gauges) moving = gauge.step() || moving;
-            if (!moving) this._anim = 0;
-            return moving;
+            if (moving) return GLib.SOURCE_CONTINUE;
+            this._anim = 0;
+            return GLib.SOURCE_REMOVE;
         });
     }
 
     on_applet_removed_from_panel() {
-        if (this._timer) Mainloop.source_remove(this._timer);
-        if (this._anim) Mainloop.source_remove(this._anim);
+        this.removed = true;
+        if (this._timer) GLib.source_remove(this._timer);
+        if (this._anim) GLib.source_remove(this._anim);
         this._timer = this._anim = 0;
         this.gpuFlame.destroy();
         this.cpuFlame.destroy();

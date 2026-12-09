@@ -12,7 +12,7 @@
 set -euo pipefail
 
 UUID="hw-tacho@Hendrik4K"
-VERSION="1.0.0"
+VERSION="1.0.1"
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 TARGET="$DATA/cinnamon/applets/$UUID"
 LOCALE="$DATA/locale"

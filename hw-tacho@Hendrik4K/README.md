@@ -23,4 +23,4 @@ The applet reads a few small files in /sys and /proc, with no helper programs, r
 
 Show or hide the GPU, CPU and memory gauges, set the update interval (1–5 s), switch smooth needles on or off, and set the command run on click.
 
-Source, demo and standalone installer: https://github.com/Hendrik4K/hardware-tacho
+Source code and demo: https://github.com/Hendrik4K/hardware-tacho
