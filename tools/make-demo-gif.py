@@ -178,6 +178,22 @@ def draw_caption(img, d):
             pts = [(sx + (r if i % 2 == 0 else r * 0.45) * math.sin(i * math.pi / 5),
                     y - (r if i % 2 == 0 else r * 0.45) * math.cos(i * math.pi / 5)) for i in range(10)]
             g.polygon(pts, fill=(*col, int(255 * alpha)), outline=(120, 70, 0, int(255 * alpha)))
+        if text == "THERMAL THROTTLING":
+            # flame in front of the text: orange outside, yellow core (the font has no flame glyph)
+            w = g.textlength(text, font=ff)
+            fx, fy, r = CAP_X - w / 2 - ff.size * 0.8, y + ff.size * 0.5, ff.size * 0.4
+
+            def flame(sc, base):
+                # teardrop with a pointed tip that bends a little to the side, round at the bottom
+                pts = []
+                for i in range(61):
+                    u = i / 60 * 2 * math.pi
+                    yy = (1 + math.cos(u)) / 2                  # 1 = tip, 0 = bottom
+                    x = math.sin(u) * math.sin(u / 2) ** 1.6 + 0.35 * yy ** 2.5
+                    pts.append((fx + x * r * sc * 1.5, base - yy * r * sc * 2.5))
+                return pts
+            g.polygon(flame(1.0, fy), fill=(255, 95, 20, int(255 * alpha)), outline=(110, 30, 0, int(255 * alpha)))
+            g.polygon(flame(0.55, fy - r * 0.15), fill=(255, 220, 70, int(255 * alpha)))
         if text == "TEMPERATURE":
             # horizontal thermometer: fills from green over yellow to orange as the temperature rises
             temp = gpu_temp(d)
