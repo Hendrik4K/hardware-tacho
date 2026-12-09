@@ -11,9 +11,10 @@ applet shows the temperatures.
 
 --scene   1920x1080 picture of the desktop without the applet (the applet area is pasted from the recording)
 --rec     recording of the applet only (ffmpeg x11grab, 20 fps, frames 0001.png ...)
---rec-x   x position of the cropped recording on the scene; --crop: x range used from each frame
+--rec-x   x position of the applet on the scene; --rec-from-x: x where it was recorded (default: same);
+          --crop: x range used from each frame
 --sync    recording frame where the load starts (t = 0 of the demo timeline)
---labels  scene x of the centre of the "GPU" and "CPU" labels (for the hover)
+--labels  x of the centre of the "GPU" and "CPU" labels, relative to --rec-x (for the hover)
 """
 import argparse, math, pathlib, subprocess, tempfile
 import numpy as np
@@ -27,7 +28,8 @@ ap.add_argument("--crop", type=int, nargs=2, required=True)
 ap.add_argument("--sync", type=int, required=True)
 ap.add_argument("--cursor", required=True)
 ap.add_argument("--hotspot", type=int, nargs=2, default=(0, 0))
-ap.add_argument("--labels", type=int, nargs=2, default=(874, 989))
+ap.add_argument("--labels", type=int, nargs=2, default=(23, 138))
+ap.add_argument("--rec-from-x", type=int)
 ap.add_argument("--out", default=str(pathlib.Path(__file__).resolve().parent.parent / "docs" / "demo.gif"))
 args = ap.parse_args()
 
@@ -40,6 +42,16 @@ rec = [Image.open(p).convert("RGB").crop((args.crop[0], 0, args.crop[1], 40))
        for p in sorted(pathlib.Path(args.rec).glob("*.png"))]
 TW = rec[0].width
 TX, TY = args.rec_x, H - PANEL_H
+FROM_X = TX if args.rec_from_x is None else args.rec_from_x
+# the recording carries the panel background of where it was made; swap it for the one at the new place
+OLD_BG = np.asarray(scene.crop((FROM_X, TY, FROM_X + TW, H)), float)
+NEW_BG = np.asarray(scene.crop((TX, TY, TX + TW, H)), float)
+
+
+def move(tacho):
+    a = np.asarray(tacho, float)
+    m = np.clip((np.abs(a - OLD_BG).max(-1, keepdims=True) - 6) / 30, 0, 1)
+    return Image.fromarray((m * a + (1 - m) * (NEW_BG + a - OLD_BG)).clip(0, 255).astype("uint8"))
 cursor = Image.open(args.cursor).convert("RGBA")
 HOT = (args.hotspot[0] / cursor.width, args.hotspot[1] / cursor.height)
 
@@ -64,13 +76,14 @@ T_INTRO, T_FLY = 1.0, 2.3
 T_LOAD = T_INTRO + T_FLY + 0.4        # demo t = 0: load starts (recording frame --sync)
 DEMO_END = 17.0
 T_END = T_LOAD + DEMO_END
-T_FADE = 0.6
-TOTAL = T_END + T_FADE
+T_OUT = 2.6                           # camera flies back out, the end matches the start
+TOTAL = T_END + T_OUT
 
 # camera: whole desktop -> close-up of the applet, with room above it for the captions
 CX = TX + TW / 2
 VW = 500
-END_VIEW = (CX - VW / 2, H - VW * 9 / 16, CX + VW / 2, H)
+VX = min(max(CX - VW / 2, 0), W - VW)
+END_VIEW = (VX, H - VW * 9 / 16, VX + VW, H)
 
 
 def view_at(t):
@@ -83,11 +96,11 @@ def to_out(view, x, y):
 
 
 # pointer path in scene coordinates (its tip); size in GIF pixels
-GPU_L, CPU_L, LABEL_Y = args.labels[0] + 9, args.labels[1] + 9, TY + 27
+GPU_L, CPU_L, LABEL_Y = TX + args.labels[0] + 9, TX + args.labels[1] + 9, TY + 27
 REST = (CX + 40, TY - 30)              # waits just above the gauges during the show
 POINTS = [  # (demo t, x, y)
     (11.0, *REST), (12.0, GPU_L, LABEL_Y), (13.7, GPU_L + 1, LABEL_Y), (14.1, CPU_L, LABEL_Y),
-    (15.7, CPU_L + 1, LABEL_Y), (16.4, CX + 70, TY - 60), (DEMO_END, CX + 70, TY - 60)]
+    (15.7, CPU_L + 1, LABEL_Y), (16.5, *REST), (DEMO_END, *REST)]
 REAL_SIZE = 24 * OUT_W / VW            # the real 24 px pointer, seen through the zoomed camera
 
 
@@ -95,7 +108,7 @@ def pointer_at(t):
     """(tip position, size, position given in GIF space?)"""
     if t < T_INTRO + T_FLY:
         f = ease((t - T_INTRO) / T_FLY)
-        big = 130 * (1 + 0.05 * math.sin(t * 6)) if t < T_INTRO else 130
+        big = 130 * (1 + 0.05 * math.sin(t / T_INTRO * 2 * math.pi)) if t < T_INTRO else 130
         size = lerp(big, REAL_SIZE, f)
         # starts with its middle in the middle of the screen and ends at REST
         end = to_out(view_at(t), *REST)
@@ -140,6 +153,9 @@ def gpu_temp(d):   # same curve as the recorded demo (chip temperature)
     return lerp(62, 92, ease((d - 5.5) / 3.0))
 
 
+CAP_X = min(max((CX - END_VIEW[0]) / VW * OUT_W, 175), OUT_W - 175)
+
+
 def draw_caption(img, d):
     layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
     g = ImageDraw.Draw(layer)
@@ -152,20 +168,20 @@ def draw_caption(img, d):
         ff = base.font_variant(size=int(base.size * pop))
         y = OUT_H * 0.42
         halo = Image.new("RGBA", img.size, (0, 0, 0, 0))
-        ImageDraw.Draw(halo).text((OUT_W / 2, y), text, font=ff, anchor="mm", fill=(*col, int(200 * alpha)))
+        ImageDraw.Draw(halo).text((CAP_X, y), text, font=ff, anchor="mm", fill=(*col, int(200 * alpha)))
         layer.alpha_composite(halo.filter(ImageFilter.GaussianBlur(7)))
-        g.text((OUT_W / 2 + 2, y + 2), text, font=ff, anchor="mm", fill=(0, 0, 0, int(150 * alpha)))
-        g.text((OUT_W / 2, y), text, font=ff, anchor="mm", fill=(*col, int(255 * alpha)))
+        g.text((CAP_X + 2, y + 2), text, font=ff, anchor="mm", fill=(0, 0, 0, int(150 * alpha)))
+        g.text((CAP_X, y), text, font=ff, anchor="mm", fill=(*col, int(255 * alpha)))
         if text == "POWER LIMIT":
             w = g.textlength(text, font=ff)
-            sx, r = OUT_W / 2 - w / 2 - ff.size * 0.75, ff.size * 0.5
+            sx, r = CAP_X - w / 2 - ff.size * 0.75, ff.size * 0.5
             pts = [(sx + (r if i % 2 == 0 else r * 0.45) * math.sin(i * math.pi / 5),
                     y - (r if i % 2 == 0 else r * 0.45) * math.cos(i * math.pi / 5)) for i in range(10)]
             g.polygon(pts, fill=(*col, int(255 * alpha)), outline=(120, 70, 0, int(255 * alpha)))
         if text == "TEMPERATURE":
             # horizontal thermometer: fills from green over yellow to orange as the temperature rises
             temp = gpu_temp(d)
-            x0, x1, by = OUT_W / 2 - 140, OUT_W / 2 + 140, y + 34
+            x0, x1, by = CAP_X - 140, CAP_X + 140, y + 34
             frac = (temp - 35) / (110 - 35)
             g.rounded_rectangle([x0, by - 7, x1, by + 7], radius=7, fill=(20, 22, 30, int(170 * alpha)),
                                 outline=(255, 255, 255, int(120 * alpha)))
@@ -191,11 +207,16 @@ def glow(tacho, strength):
 frames = []
 for k in range(int(TOTAL * FPS)):
     t = k / FPS
-    if T_INTRO < t < T_INTRO + T_FLY + 0.2:   # the flight runs at half the frame rate: keeps the file small
+    if T_INTRO < t < T_INTRO + T_FLY + 0.2 or t > T_END:   # flights at half the frame rate: smaller file
         t = (k // 2) * 2 / FPS
     d = t - T_LOAD
     img = scene.copy()
     tacho = rec_frame(t)
+    if t > T_END:   # flight back: the needles fall back (ramp-up played backwards), the camera mirrors the intro
+        back = t - T_END
+        tacho = rec[max(args.sync + 36 - int(back * REC_FPS * 1.4), 0)]
+        t = T_INTRO + T_FLY * (1 - back / T_OUT)
+    tacho = move(tacho)
     if 0 <= d < 2.6:
         tacho = glow(tacho, 0.55 + 0.45 * math.sin(d * 7) ** 2)
     img.paste(tacho, (TX, TY), mask)
@@ -230,10 +251,6 @@ for k in range(int(TOTAL * FPS)):
         out.alpha_composite(lay)
     frames.append(out.convert("RGB"))
 
-# last bit: cross-fade back to the first frame, so the loop is smooth
-nf = int(T_FADE * FPS)
-for k in range(nf):
-    frames[-nf + k] = Image.blend(frames[-nf + k], frames[0], (k + 1) / nf)
 
 with tempfile.TemporaryDirectory() as tmp:
     for k, f in enumerate(frames):
